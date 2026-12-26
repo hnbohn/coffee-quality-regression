@@ -2,7 +2,7 @@
 
 A regression analysis of which measurable traits of a coffee lot are associated with its cup score, using 1,040 Coffee Quality Institute reviews.
 
-**[Read the full report (PDF)](coffee-quality-report.pdf)**
+**[Read the full report (PDF)](https://hnbohn.github.io/coffee-quality-regression/coffee-quality-report.pdf)**
 
 ![Standardized coefficients with 95% confidence intervals for altitude, moisture, and Category Two defects](figures/coefficient-plot.png)
 
