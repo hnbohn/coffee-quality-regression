@@ -53,3 +53,11 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
+
+.Rproj.user/
+*.Rproj
+*.log
+*.tex
+!preamble.tex
+*_files/
+*_cache/

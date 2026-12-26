@@ -1,0 +1,803 @@
+---
+title: "Predicting Coffee Quality"
+author: "Haley Bohn"
+date: "Advanced Linear Regression  |  Willamette University  |  December 2026"
+output:
+  bookdown::pdf_document2:
+    latex_engine: xelatex
+    number_sections: true
+    toc: false
+    highlight: tango
+    extra_dependencies:
+    - setspace
+    - float
+    includes:
+      in_header: preamble.tex
+  bookdown::html_document2:
+    theme: cosmo
+    highlight: tango
+    number_sections: true
+    toc: true
+    toc_float: true
+    code_folding: hide
+    df_print: paged
+  pdf_document:
+    toc: true
+keywords:
+- linear regression
+- variable selection
+- multicollinearity
+- coffee quality
+params:
+  portfolio: true
+abstract: "This report examines which measurable characteristics of a coffee lot are
+  associated with its total cup score, using Coffee Quality Institute reviews of 1,040
+  arabica and robusta lots. Simple and multiple linear regression were fit, and backward
+  elimination at a significance level of 0.15 was used to select predictors from mean
+  altitude, bean moisture, and counts of Category One (severe) and Category Two (less
+  severe) bean defects. The final model retains altitude, moisture, and Category Two
+  defects. Holding the others constant, each additional 1,000 meters of altitude is
+  associated with a cup score about 1.0 points higher, while higher moisture and more
+  Category Two defects are associated with lower scores. Multicollinearity
+  was not a concern (all variance inflation factors below 1.1). The model is statistically
+  significant but explains only about 13% of the variability in cup scores, so most
+  of what separates high- and low-scoring coffees is not captured by these variables.\n"
+subtitle: A Regression Analysis of Cup Scores
+geometry: margin=1in
+fontsize: 12pt
+mainfont: Georgia
+sansfont: Calibri
+monofont: Consolas
+colorlinks: true
+linkcolor: coffee
+urlcolor: coffee
+---
+
+```{r setup, include=FALSE}
+# Global options: hide code in the body, keep figures where they are written
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.pos = "H", fig.align = "center")
+```
+
+```{css, echo=FALSE}
+h1, h2, h3, .title { color: #6F4E37; }
+a { color: #6F4E37; }
+.refs p { padding-left: 2em; text-indent: -2em; }
+```
+
+```{r analysis, include=FALSE}
+## =====================================================================
+## COFFEE QUALITY REGRESSION: COMPLETE ANALYSIS CODE
+## Packages (install once with install.packages() if needed):
+##   tidyverse, broom, GGally, car, leaps, knitr, kableExtra
+## The data are read directly from GitHub (internet connection needed).
+## =====================================================================
+library(tidyverse)    # data wrangling and ggplot2
+library(broom)        # tidy() and glance() for model output
+library(GGally)       # ggpairs() scatter plot matrix
+library(car)          # vif() variance inflation factors
+library(leaps)        # regsubsets() automated variable selection
+library(knitr)        # kable() tables
+library(kableExtra)   # table styling
+
+## 0. STYLE AND READABLE LABELS
+coffee_col <- "#6F4E37"
+theme_set(theme_minimal(base_size = 11))
+options(width = 75, knitr.kable.NA = "")  # leave empty table cells blank
+
+# Shared look for every table; fit_width shrinks wide tables to the page
+style_table <- function(tab, fit_width = FALSE) {
+  tab %>%
+    kable_styling(latex_options = c("striped", "HOLD_position", if (fit_width) "scale_down"),
+                  bootstrap_options = c("striped", "condensed"),
+                  full_width = FALSE, font_size = 10) %>%
+    row_spec(0, bold = TRUE, color = "white", background = coffee_col)
+}
+
+var_labels <- c(Total.Cup.Points = "Total cup points",
+                altitude_mean_meters = "Altitude (m)",
+                Moisture = "Moisture",
+                Category.One.Defects = "Category One defects",
+                Category.Two.Defects = "Category Two defects")
+term_labels <- c("(Intercept)" = "Intercept", var_labels[-1])
+short_lab <- c(altitude_mean_meters = "altitude",
+               Moisture = "moisture",
+               Category.Two.Defects = "Category Two defects")
+
+## 1. DATA: read directly from GitHub, combine arabica and robusta
+base_url <- "https://raw.githubusercontent.com/jldbc/coffee-quality-database/master/data/"
+arabica <- read_csv(paste0(base_url, "arabica_data_cleaned.csv"))
+robusta <- read_csv(paste0(base_url, "robusta_data_cleaned.csv"))
+
+# Rename robusta columns so they match the arabica names, then stack the data
+robusta <- robusta %>%
+  select(-`...1`) %>%
+  rename(Aroma = `Fragrance...Aroma`,
+         Sweetness = `Bitter...Sweet`,
+         Uniformity = `Uniform.Cup`,
+         Acidity = `Salt...Acid`,
+         Body = `Mouthfeel`)
+arabica <- arabica %>%
+  select(-`...1`)
+coffee <- rbind(arabica, robusta)
+
+## 2. CLEANING
+# Keep the response and the four candidate predictors; drop missing values
+coffee_box <- coffee %>%
+  select(Total.Cup.Points, altitude_mean_meters, Moisture,
+         Category.One.Defects, Category.Two.Defects) %>%
+  drop_na()
+
+# 1.5 * IQR rule for cup points (y outliers) and altitude (x leverage points)
+q_y <- quantile(coffee_box$Total.Cup.Points, c(0.25, 0.75))
+iqr_y <- unname(q_y[2] - q_y[1])
+fence_y_lower <- unname(q_y[1]) - 1.5 * iqr_y
+fence_y_upper <- unname(q_y[2]) + 1.5 * iqr_y
+
+q_x <- quantile(coffee_box$altitude_mean_meters, c(0.25, 0.75))
+iqr_x <- unname(q_x[2] - q_x[1])
+fence_x_lower <- unname(q_x[1]) - 1.5 * iqr_x
+fence_x_upper <- unname(q_x[2]) + 1.5 * iqr_x
+
+fence_y_lower
+fence_y_upper
+fence_x_lower
+fence_x_upper
+
+# Flag the rows outside the fences and count them
+coffee_flag <- coffee_box %>%
+  mutate(y_outlier = Total.Cup.Points < fence_y_lower | Total.Cup.Points > fence_y_upper,
+         x_leverage = altitude_mean_meters < fence_x_lower | altitude_mean_meters > fence_x_upper)
+
+count(coffee_flag, y_outlier, x_leverage)
+
+n_y_out <- sum(coffee_flag$y_outlier)
+n_x_lev <- sum(coffee_flag$x_leverage)
+pct_flag <- 100 * mean(coffee_flag$y_outlier | coffee_flag$x_leverage)
+
+# Remove invalid values (data entry errors)
+coffee_clean <- coffee_box %>%
+  filter(Total.Cup.Points > 0,
+         altitude_mean_meters > 0,
+         altitude_mean_meters <= 5000)
+
+# SLR data: remove influential points (Cook's distance > 4/n)
+fit_clean_slr <- lm(Total.Cup.Points ~ altitude_mean_meters, data = coffee_clean)
+coffee_slr_final <- coffee_clean %>%
+  mutate(cooks = cooks.distance(fit_clean_slr)) %>%
+  filter(cooks <= 4 / nrow(coffee_clean)) %>%
+  select(-cooks)
+
+# MLR data: remove influential points (Cook's distance > 4/n)
+fit_clean_mlr <- lm(Total.Cup.Points ~ altitude_mean_meters + Moisture +
+                      Category.One.Defects + Category.Two.Defects,
+                    data = coffee_clean)
+coffee_mlr_final <- coffee_clean %>%
+  mutate(cooks = cooks.distance(fit_clean_mlr)) %>%
+  filter(cooks <= 4 / nrow(coffee_clean)) %>%
+  select(-cooks)
+
+n_box <- nrow(coffee_box)
+n_clean <- nrow(coffee_clean)
+n_slr <- nrow(coffee_slr_final)
+n_mlr <- nrow(coffee_mlr_final)
+
+d <- coffee_mlr_final           # analysis data for the multiple regression
+n <- nrow(d)
+n_zero <- sum(d$Moisture == 0)  # rows with moisture recorded as exactly 0
+
+## 3. DESCRIPTIVE STATISTICS AND CORRELATIONS
+d_long <- d %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  mutate(variable = factor(unname(var_labels[variable]), levels = unname(var_labels)))
+
+desc <- d_long %>%
+  group_by(variable) %>%
+  summarise(Mean = mean(value), SD = sd(value), Min = min(value), Max = max(value)) %>%
+  rename(Variable = variable)
+
+mean_y <- mean(d$Total.Cup.Points)
+sd_y <- sd(d$Total.Cup.Points)
+mean_alt <- mean(d$altitude_mean_meters)
+sd_alt <- sd(d$altitude_mean_meters)
+min_alt <- min(d$altitude_mean_meters)
+mean_def1 <- mean(d$Category.One.Defects)
+mean_def2 <- mean(d$Category.Two.Defects)
+
+cr <- cor(d)
+pred_cr <- cr[-1, -1]
+max_pred_r <- max(abs(pred_cr[upper.tri(pred_cr)]))
+
+## 4. SIMPLE LINEAR REGRESSION (altitude only)
+fit_slr <- lm(Total.Cup.Points ~ altitude_mean_meters, data = coffee_slr_final)
+summary(fit_slr)
+anova(fit_slr)
+
+## 5. FULL MULTIPLE REGRESSION MODEL
+modFull <- lm(Total.Cup.Points ~ altitude_mean_meters + Moisture +
+                Category.One.Defects + Category.Two.Defects, data = d)
+summary(modFull)
+anova(modFull)
+
+# ANOVA table from scratch with matrices (hat matrix method)
+Y <- as.matrix(d$Total.Cup.Points)
+X <- cbind(1, d$altitude_mean_meters, d$Moisture,
+           d$Category.One.Defects, d$Category.Two.Defects)
+H <- X %*% solve(t(X) %*% X) %*% t(X)  # hat matrix
+I <- diag(n)                           # identity matrix
+ones <- matrix(1, nrow = n, ncol = 1)
+J <- ones %*% t(ones)                  # matrix of ones
+
+SSRes_full <- as.numeric(t(Y) %*% (I - H) %*% Y)    # residual SS
+SSReg_full <- as.numeric(t(Y) %*% (H - J/n) %*% Y)  # regression SS
+SSTot <- as.numeric(t(Y) %*% (I - J/n) %*% Y)       # total SS
+
+anova_full <- tibble(Source = c("Regression", "Residual", "Total"),
+                     df = c(4, n - 5, n - 1),
+                     SS = c(SSReg_full, SSRes_full, SSTot),
+                     MS = c(SSReg_full / 4, SSRes_full / (n - 5), NA))
+
+## 6. BACKWARD ELIMINATION (alpha = 0.15) 
+alpha <- 0.15
+cut4 <- qf(alpha, df1 = 1, df2 = n - 5, lower.tail = FALSE)  # cutoff, 4 predictors
+d1 <- drop1(modFull, test = "F")                             # partial F per predictor
+d1
+
+# Category.One.Defects has the smallest F, so remove it
+modBack_2 <- lm(Total.Cup.Points ~ altitude_mean_meters + Moisture +
+                  Category.Two.Defects, data = d)
+cut3 <- qf(alpha, df1 = 1, df2 = n - 4, lower.tail = FALSE)  # cutoff, 3 predictors
+d2 <- drop1(modBack_2, test = "F")                           # all F exceed the cutoff
+d2
+
+# Full vs. reduced model: partial F-test for Category.One.Defects
+cmp <- anova(modBack_2, modFull)
+cmp
+
+# Joint test: moisture and Category.Two.Defects beyond altitude alone
+m_alt <- lm(Total.Cup.Points ~ altitude_mean_meters, data = d)
+joint <- anova(m_alt, modBack_2)
+joint
+
+# Automated backward selection (agrees with the manual steps)
+regfit.bwd <- regsubsets(Total.Cup.Points ~ altitude_mean_meters + Moisture +
+                           Category.One.Defects + Category.Two.Defects,
+                         data = d, method = "backward")
+summary(regfit.bwd)
+
+## 7. FINAL MODEL
+summary(modBack_2)
+anova(modBack_2)
+
+# Final model ANOVA table from scratch
+X3 <- cbind(1, d$altitude_mean_meters, d$Moisture, d$Category.Two.Defects)
+H3 <- X3 %*% solve(t(X3) %*% X3) %*% t(X3)
+SSRes_red <- as.numeric(t(Y) %*% (I - H3) %*% Y)
+SSReg_red <- as.numeric(t(Y) %*% (H3 - J/n) %*% Y)
+
+anova_final <- tibble(Source = c("Regression", "Residual", "Total"),
+                      df = c(3, n - 4, n - 1),
+                      SS = c(SSReg_red, SSRes_red, SSTot),
+                      MS = c(SSReg_red / 3, SSRes_red / (n - 4), NA))
+
+## 8. MULTICOLLINEARITY
+vif_full <- vif(modFull)
+vif_final <- vif(modBack_2)
+
+## 9. SENSITIVITY
+# Refit without moisture values of 0
+d_nz <- d %>%
+  filter(Moisture > 0)
+n_nz <- nrow(d_nz)
+modFull_nz <- lm(Total.Cup.Points ~ altitude_mean_meters + Moisture +
+                   Category.One.Defects + Category.Two.Defects, data = d_nz)
+summary(modFull_nz)
+
+# Refit with the influential points kept (only data entry errors removed)
+drop1(fit_clean_mlr, test = "F")  # Category.One.Defects is still the only one below the cutoff
+modFinal_all <- lm(Total.Cup.Points ~ altitude_mean_meters + Moisture +
+                     Category.Two.Defects, data = coffee_clean)
+summary(modFinal_all)
+
+## 10. STANDARDIZED COEFFICIENTS (final model, all variables z-scored)
+d_std <- as.data.frame(scale(d))
+modStd <- lm(Total.Cup.Points ~ altitude_mean_meters + Moisture + Category.Two.Defects,
+             data = d_std)
+ci_std <- confint(modStd)
+std_terms <- c("altitude_mean_meters", "Moisture", "Category.Two.Defects")
+std_tab <- tibble(term = std_terms,
+                  beta = unname(coef(modStd)[std_terms]),
+                  lower = unname(ci_std[std_terms, 1]),
+                  upper = unname(ci_std[std_terms, 2])) %>%
+  mutate(label = factor(unname(var_labels[term]), levels = rev(unname(var_labels[term]))))
+
+std_ord <- std_tab[order(-abs(std_tab$beta)), ]
+ord_items <- paste0(short_lab[std_ord$term], " (", sprintf("%.2f", std_ord$beta), ")")
+ord_text <- paste0(ord_items[1], ", ", ord_items[2], ", and ", ord_items[3])
+all_clear <- all(std_tab$lower * std_tab$upper > 0)
+
+coef_plot <- ggplot(std_tab, aes(x = beta, y = label)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_pointrange(aes(xmin = lower, xmax = upper), color = coffee_col, size = 0.7) +
+  labs(x = "Standardized coefficient (SD of cup score per SD of predictor)", y = NULL)
+
+coef_cap <- paste0("Standardized coefficients with 95% confidence intervals (change in cup score, in standard deviations, per one-standard-deviation increase in the predictor). ",
+                   ifelse(all_clear,
+                          "No interval crosses zero, so all three effects are clearly different from zero. ",
+                          "At least one interval crosses zero. "),
+                   "Largest to smallest effect: ", ord_text, ".")
+
+## 11. NUMBERS USED IN THE TEXT (all pulled from the models)
+sm_slr <- summary(fit_slr)
+sm_full <- summary(modFull)
+sm_final <- summary(modBack_2)
+cf_slr <- sm_slr$coefficients
+cf_full <- sm_full$coefficients
+cf_final <- sm_final$coefficients
+cf_nz <- summary(modFull_nz)$coefficients
+fs_slr <- sm_slr$fstatistic
+fs_full <- sm_full$fstatistic
+fs_final <- sm_final$fstatistic
+
+slr_t <- cf_slr["altitude_mean_meters", 3]
+slr_df <- fit_slr$df.residual
+slr_F <- unname(fs_slr[1])
+slr_R2 <- sm_slr$r.squared
+
+full_F <- unname(fs_full[1])
+full_df1 <- unname(fs_full[2])
+full_df2 <- unname(fs_full[3])
+full_R2 <- sm_full$r.squared
+full_adj <- sm_full$adj.r.squared
+full_p_def1 <- cf_full["Category.One.Defects", 4]
+
+fin_F <- unname(fs_final[1])
+fin_df1 <- unname(fs_final[2])
+fin_df2 <- unname(fs_final[3])
+fin_R2 <- sm_final$r.squared
+fin_adj <- sm_final$adj.r.squared
+fin_rse <- sm_final$sigma
+
+pf_alt1 <- d1["altitude_mean_meters", "F value"]
+pf_moist1 <- d1["Moisture", "F value"]
+pf_def1 <- d1["Category.One.Defects", "F value"]
+pf_def2_1 <- d1["Category.Two.Defects", "F value"]
+pf_alt2 <- d2["altitude_mean_meters", "F value"]
+pf_moist2 <- d2["Moisture", "F value"]
+pf_def2_2 <- d2["Category.Two.Defects", "F value"]
+
+F_cmp <- cmp$F[2]
+cmp_df2 <- cmp$Res.Df[2]
+joint_F <- round(joint$F[2], 1)
+joint_df1 <- joint$Df[2]
+joint_df2 <- joint$Res.Df[2]
+
+eff_alt1000 <- cf_final["altitude_mean_meters", 1] * 1000
+eff_moist01 <- cf_final["Moisture", 1] * 0.01
+eff_def2 <- cf_final["Category.Two.Defects", 1]
+
+full_moist <- cf_full["Moisture", 1]
+nz_moist <- cf_nz["Moisture", 1]
+all_alt1000 <- coef(modFinal_all)[["altitude_mean_meters"]] * 1000
+all_R2 <- summary(modFinal_all)$r.squared
+vif_min <- min(vif_full)
+vif_max <- max(vif_full)
+
+# Equations written as LaTeX strings, with the variables named in words
+b_slr <- coef(fit_slr)
+eq_slr <- paste0("\\text{Predicted score} = ", sprintf("%.2f", b_slr[1]),
+                 ifelse(b_slr[2] >= 0, " + ", " - "), sprintf("%.6f", abs(b_slr[2])), "\\,(\\text{altitude})")
+b_full <- coef(modFull)
+eq_full <- paste0("\\begin{aligned}\\text{Predicted score} = {}& ", sprintf("%.3f", b_full[1]),
+                  ifelse(b_full[2] >= 0, " + ", " - "), sprintf("%.6f", abs(b_full[2])),
+                  "\\,(\\text{altitude})",
+                  ifelse(b_full[3] >= 0, " + ", " - "), sprintf("%.3f", abs(b_full[3])),
+                  "\\,(\\text{moisture})",
+                  "\\\\ & ",  # line break to fit the page
+                  ifelse(b_full[4] >= 0, " + ", " - "), sprintf("%.4f", abs(b_full[4])),
+                  "\\,(\\text{Category One defects})",
+                  ifelse(b_full[5] >= 0, " + ", " - "), sprintf("%.4f", abs(b_full[5])),
+                  "\\,(\\text{Category Two defects})\\end{aligned}")
+b_fin <- coef(modBack_2)
+eq_final <- paste0("\\begin{aligned}\\text{Predicted score} = {}& ", sprintf("%.3f", b_fin[1]),
+                   ifelse(b_fin[2] >= 0, " + ", " - "), sprintf("%.6f", abs(b_fin[2])),
+                   "\\,(\\text{altitude})",
+                   ifelse(b_fin[3] >= 0, " + ", " - "), sprintf("%.3f", abs(b_fin[3])),
+                   "\\,(\\text{moisture})",
+                   "\\\\ & ",
+                   ifelse(b_fin[4] >= 0, " + ", " - "), sprintf("%.4f", abs(b_fin[4])),
+                   "\\,(\\text{Category Two defects})\\end{aligned}")
+
+## 12. TABLES FOR THE REPORT
+# Estimated models: coefficients with significance stars, then fit statistics
+tid_all <- bind_rows(mutate(tidy(fit_slr), model = "Simple"),
+                     mutate(tidy(modFull), model = "Full"),
+                     mutate(tidy(modBack_2), model = "Final")) %>%
+  mutate(stars = ifelse(p.value < 0.001, "***",
+                        ifelse(p.value < 0.01, "**", ifelse(p.value < 0.05, "*", ""))),
+         cell = paste0(sprintf("%.4g", estimate), stars),
+         term = unname(term_labels[term])) %>%
+  select(model, term, cell) %>%
+  pivot_wider(names_from = model, values_from = cell)
+tid_all[is.na(tid_all)] <- ""
+
+fit_rows <- tibble(
+  term = c("R-squared", "Adjusted R-squared", "F-statistic (df)", "Residual SE"),
+  Simple = c(sprintf("%.4f", sm_slr$r.squared), sprintf("%.4f", sm_slr$adj.r.squared),
+             sprintf("%.1f (%.0f, %.0f)", fs_slr[1], fs_slr[2], fs_slr[3]),
+             sprintf("%.3f", sm_slr$sigma)),
+  Full = c(sprintf("%.4f", full_R2), sprintf("%.4f", full_adj),
+           sprintf("%.2f (%.0f, %.0f)", fs_full[1], fs_full[2], fs_full[3]),
+           sprintf("%.3f", sm_full$sigma)),
+  Final = c(sprintf("%.4f", fin_R2), sprintf("%.4f", fin_adj),
+            sprintf("%.2f (%.0f, %.0f)", fs_final[1], fs_final[2], fs_final[3]),
+            sprintf("%.3f", fin_rse)))
+
+models_tab <- bind_rows(tid_all, fit_rows)
+names(models_tab) <- c("Term", paste0("Simple (n = ", n_slr, ")"),
+                       paste0("Full (n = ", n, ")"), paste0("Final (n = ", n, ")"))
+
+# Final model coefficients with standardized coefficients
+coef_tab <- tidy(modBack_2, conf.int = TRUE) %>%
+  left_join(select(std_tab, term, beta), by = "term") %>%
+  transmute(Term = unname(term_labels[term]),
+            Estimate = sprintf("%.4g", estimate),
+            `Std. error` = sprintf("%.3g", std.error),
+            t = sprintf("%.2f", statistic),
+            `p-value` = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value)),
+            `95% CI` = paste0("(", sprintf("%.3g", conf.low), ", ", sprintf("%.3g", conf.high), ")"),
+            `Standardized beta` = ifelse(is.na(beta), "", sprintf("%.3f", beta)))
+
+# Variance inflation factors for the full and final models
+vif_tab <- tibble(Variable = unname(var_labels[names(vif_full)]),
+                  `Full model` = as.numeric(vif_full),
+                  `Final model` = as.numeric(vif_final[names(vif_full)]))
+
+# Backward elimination partial F values (from drop1 output)
+backward_tab <- tibble(
+  Step = c("1 (full model)", "2 (Category One defects removed)"),
+  Altitude = c(sprintf("%.2f", pf_alt1), sprintf("%.2f", pf_alt2)),
+  Moisture = c(sprintf("%.2f", pf_moist1), sprintf("%.2f", pf_moist2)),
+  `Category One defects` = c(sprintf("%.4f", pf_def1), "removed"),
+  `Category Two defects` = c(sprintf("%.2f", pf_def2_1), sprintf("%.2f", pf_def2_2)))
+
+# Best model of each size from regsubsets()
+rs <- summary(regfit.bwd)$which
+rs_vars <- character(nrow(rs))
+for (i in 1:nrow(rs)) {
+  rs_vars[i] <- paste(unname(var_labels[colnames(rs)[rs[i, ]][-1]]), collapse = ", ")
+}
+regsubsets_tab <- tibble(`Model size` = 1:nrow(rs), `Variables in the best model` = rs_vars)
+
+# Captions that carry computed numbers
+cap_full <- paste0("ANOVA table for the full model: F = ", sprintf("%.2f", full_F), " on ",
+                   full_df1, " and ", full_df2, " df (p < 0.001); R-squared = ",
+                   sprintf("%.3f", full_R2), ", adjusted R-squared = ",
+                   sprintf("%.3f", full_adj), ".")
+cap_final <- paste0("ANOVA table for the final model: F = ", sprintf("%.2f", fin_F), " on ",
+                    fin_df1, " and ", fin_df2, " df (p < 0.001); R-squared = ",
+                    sprintf("%.4f", fin_R2), ", adjusted R-squared = ",
+                    sprintf("%.4f", fin_adj), ".")
+cap_pairs <- paste0("Scatter plot matrix with pairwise correlations. Cup points rise with altitude and fall with moisture and Category Two defects, while the predictors are only weakly related to one another (largest |r| = ",
+                    sprintf("%.2f", max_pred_r), "), which previews the low variance inflation factors. Moisture shows a separate band of zeros.")
+```
+
+```{r figure-ref, include=FALSE}
+# Coefficient plot: in the body for the portfolio version, in Appendix A otherwise
+coef_ref <- ifelse(params$portfolio, "\\@ref(fig:coef-plot-body)", "\\@ref(fig:coef-plot-app)")
+```
+
+```{r robustness-calc, include=FALSE, eval=params$portfolio}
+## =====================================================================
+## ROBUSTNESS CHECK
+## Extra packages: sandwich, lmtest
+## =====================================================================
+library(sandwich)  # vcovHC(): heteroscedasticity-consistent covariance
+library(lmtest)    # coeftest(): tests with a custom covariance matrix
+
+# Robust (HC3) standard errors for the final model
+rob <- coeftest(modBack_2, vcov = vcovHC(modBack_2, type = "HC3"))
+
+# Nonparametric bootstrap: resample the rows, refit the final model, keep the coefficients
+set.seed(441)
+B <- 2000
+boot_coefs <- matrix(NA, nrow = B, ncol = 4)
+for (b in 1:B) {
+  idx <- sample(1:n, size = n, replace = TRUE)
+  fit_b <- lm(Total.Cup.Points ~ altitude_mean_meters + Moisture + Category.Two.Defects,
+              data = d[idx, ])
+  boot_coefs[b, ] <- coef(fit_b)
+}
+# Middle 95% of the bootstrap coefficients (percentile intervals)
+boot_lo <- unname(apply(boot_coefs, 2, quantile, probs = 0.025))
+boot_hi <- unname(apply(boot_coefs, 2, quantile, probs = 0.975))
+
+# Table: classical and robust standard errors with bootstrap intervals
+rob_tab <- tibble(
+  Term = unname(term_labels[names(coef(modBack_2))]),
+  Estimate = sprintf("%.4g", coef(modBack_2)),
+  `Classical SE` = sprintf("%.3g", cf_final[, 2]),
+  `Robust SE (HC3)` = sprintf("%.3g", rob[, 2]),
+  `Robust p-value` = ifelse(rob[, 4] < 0.001, "< 0.001", sprintf("%.3f", rob[, 4])),
+  `Bootstrap 95% CI` = paste0("(", sprintf("%.3g", boot_lo), ", ", sprintf("%.3g", boot_hi), ")"))
+
+# Do all three predictors hold up, and how much do the standard errors change?
+rob_ok <- all(rob[-1, 4] < 0.05) & all(boot_lo[-1] * boot_hi[-1] > 0)
+rob_se_change <- 100 * max(abs(rob[-1, 2] / cf_final[-1, 2] - 1))
+```
+
+```{r key-findings, echo=FALSE, results='asis'}
+# Portfolio only: plain-language summary box ahead of the statistics
+if (params$portfolio) {
+  pc <- ifelse(knitr::is_latex_output(), "\\%", "%")
+  items <- c(
+    paste0("Higher altitude goes with higher cup scores: about ", sprintf("%.1f", eff_alt1000),
+           " points higher per additional 1,000 m."),
+    paste0("Lower moisture and fewer Category Two (less severe) bean defects go with higher scores: each 0.01 increase in moisture is associated with about ",
+           sprintf("%.2f", abs(eff_moist01)), " fewer points, and each extra Category Two defect with about ",
+           sprintf("%.2f", abs(eff_def2)), " fewer points."),
+    "Category One (severe) defects are rare and add almost no information once these three are included.",
+    paste0("These three measures explain only about ", sprintf("%.0f", 100 * fin_R2), pc,
+           " of the variability in scores, so most of what separates a high-scoring coffee from a low-scoring one is not captured here."),
+    if (rob_ok) "The findings hold up under robust standard errors and a bootstrap check.")
+  if (knitr::is_latex_output()) {
+    cat("\\begin{keybox}\n{\\sffamily\\bfseries\\color{coffee}Key findings}\\par\\vspace{2pt}\n",
+        "\\begin{itemize}\\setlength{\\itemsep}{1pt}\n",
+        paste0("\\item ", items, collapse = "\n"),
+        "\n\\end{itemize}\n\\end{keybox}\n\n", sep = "")
+  } else {
+    cat("> **Key findings**\n>\n", paste0("> - ", items, collapse = "\n"), "\n\n", sep = "")
+  }
+}
+```
+
+```{r cover-extras, echo=FALSE, results='asis'}
+# Portfolio only: repository link under the key findings, then the contents on a new page
+# To show the link, paste the repository address between the quotes
+if (params$portfolio) {
+  repo <- "https://github.com/hnbohn/coffee-quality-regression"
+  if (knitr::is_latex_output()) {
+    if (repo != "") cat("\\begin{center}\\small\\sffamily Code and data: \\url{", repo, "}\\end{center}\n\n", sep = "")
+    cat("\\newpage\n\n\\tableofcontents\n\n")
+  } else if (repo != "") {
+    cat("<p style='text-align:center'>Code and data: <a href='", repo, "'>", repo, "</a></p>\n\n", sep = "")
+  }
+}
+```
+
+# Introduction {#introduction}
+
+Coffees that score 80 or more points on the 100-point cupping scale qualify as specialty grade, which generally sells at a premium over commodity coffee. The typical lot in these data scores about `r sprintf("%.1f", mean_y)`, only `r sprintf("%.1f", mean_y - 80)` points above that line, so a point or two can matter for a producer's price and reputation. Yet a lot is scored only after it has been grown, processed, and shipped, and neither producers nor buyers can easily tell in advance which lots will score well. This report asks which measurable characteristics of a lot are associated with its total cup score, and whether a few of them can help predict it.
+
+The data are Coffee Quality Institute reviews of arabica and robusta coffees (Coffee Quality Institute, n.d.), compiled in a public repository (LeDoux, 2018; accessed October 8, 2026). The response is total cup points ($Y$). The candidate predictors are mean farm altitude in meters ($X_1$), moisture of the coffee beans as a proportion ($X_2$), and the counts of Category One ($X_3$) and Category Two ($X_4$) defects, which are severe and less severe physical flaws in the unroasted beans (defined in Section \@ref(data)). The individual sensory scores, such as aroma and flavor, were excluded because they add up to the total, which would make the regression circular.
+
+The main finding is that higher altitude is associated with higher scores, while higher moisture and more Category Two defects are associated with lower scores. Together, these three variables explain only about `r sprintf("%.0f", 100 * fin_R2)`% of the variability in cup scores. Section \@ref(data) describes the data and questions, Section \@ref(methods) the methods, Section \@ref(analysis-section) the analysis, Section \@ref(results) the results, and Section \@ref(conclusion) the conclusions. `r if (params$portfolio) "Section \\@ref(robustness) adds a robustness check."` Tables, figures, and code are in the appendices.
+
+# Data and Questions of Interest {#data}
+
+All variables are numeric: cup points, altitude, and moisture are continuous, and the defect counts are discrete.
+
+The two defect variables come from green grading, the visual inspection of unroasted beans. The Specialty Coffee Association sorts defects into two groups by presumed severity (Carmichael, 2025). Category One (primary) defects are the most serious, such as a fully black bean. Category Two (secondary) defects are milder, such as partly black or broken beans, and it can take several affected beans to count as one full defect. Under the association's 2004 protocol, a 350 g sample of specialty grade coffee could have no Category One defects and at most five full Category Two defects. The repository does not define the two counts, so this report assumes that they follow this system.
+
+Combining arabica and robusta gave `r format(n_box, big.mark = ",")` complete cases. Data entry errors (a score of 0, and altitudes of 0 m or above 5,000 m) were removed, leaving `r format(n_clean, big.mark = ",")`. The 1.5 × IQR rule flagged `r n_y_out` score outliers and `r n_x_lev` altitude leverage points (`r sprintf("%.1f", pct_flag)`% of rows). That is too many to all be errors, since low-scoring coffees and high-altitude farms are real, so only points with high influence on the fit (Cook's distance above $4/n$) were removed. This left `r format(n_slr, big.mark = ",")` rows for the simple regression and `r format(n_mlr, big.mark = ",")` for the multiple regression. Cup points average `r sprintf("%.1f", mean_y)` (SD `r sprintf("%.1f", sd_y)`), altitude averages `r format(round(mean_alt), big.mark = ",")` m (SD `r round(sd_alt)`), and the average lot has `r sprintf("%.1f", mean_def1)` Category One and `r sprintf("%.1f", mean_def2)` Category Two defects. Moisture has `r n_zero` zeros, probably missing values coded as 0, which were kept; Section \@ref(conclusion) reports how the results change without them. See Table \@ref(tab:desc-table) and Figures \@ref(fig:pairs) to \@ref(fig:box).
+
+The questions of interest are: (1) Is altitude linearly related to cup score? $H_0: \beta_1 = 0$ versus $H_a: \beta_1 \neq 0$. (2) Is at least one of the four predictors related to cup score? $H_0: \beta_1 = \beta_2 = \beta_3 = \beta_4 = 0$ versus $H_a:$ at least one $\beta_j \neq 0$. (3) Which predictors are needed? For each $j$, $H_0: \beta_j = 0$ given the others versus $H_a: \beta_j \neq 0$.
+
+# Methods {#methods}
+
+A simple linear regression with altitude was fit as a baseline, followed by a multiple linear regression with all four predictors, $Y = \beta_0 + \beta_1 X_1 + \beta_2 X_2 + \beta_3 X_3 + \beta_4 X_4 + \varepsilon$. Both were estimated by least squares. Linear models give a per-unit effect for each predictor, which suits producers asking what matters. Each coefficient was tested with a t-test, overall fit with the ANOVA F-test, and the share of variability explained with $R^2$. Variables were selected by backward elimination, which starts with all predictors and repeatedly removes the one with the smallest partial F (the F-test comparing the model with and without that variable) until every remaining variable exceeds the cutoff at $\alpha = 0.15$. Multicollinearity was checked with correlations and variance inflation factors (VIF above 5 is a concern). All variables were also standardized (mean 0, SD 1) and the final model refit, so that predictors measured in different units can be compared. The linearity, equal variance, and normality assumptions were checked with residual and Q-Q plots, and influential points with leverage plots. Analyses used R (R Core Team, 2026) with the tidyverse (Wickham et al., 2019), GGally (Schloerke et al., 2025), car (Fox & Weisberg, 2019), leaps (Lumley, 2024), and knitr (Xie, 2026).
+
+# Analysis {#analysis-section}
+
+This section compares three regression models. All three predict the same response, a lot's total cup points, and they differ only in which predictors they use:
+
+- **Simple model:** altitude (in meters) only.
+- **Full model:** all four candidate predictors, which are altitude, moisture (as a proportion), the number of Category One (severe) defects, and the number of Category Two (less severe) defects. It is called full because no predictor has been removed yet.
+- **Final model:** the predictors that remain after variable selection, which are altitude, moisture, and Category Two defects.
+
+Table \@ref(tab:models-table) lists the estimates for all three side by side.
+
+**Simple regression.** The first question is whether altitude alone is linearly related to cup score. The null hypothesis is that it is not, meaning that the altitude slope is zero ($H_0: \beta_1 = 0$). The fitted model is
+$$`r eq_slr`$$
+
+The altitude slope is significant (t = `r sprintf("%.2f", slr_t)` on `r slr_df` df, p \< 0.001; F = `r sprintf("%.1f", slr_F)` on 1 and `r slr_df` df), so the null hypothesis is rejected: lots grown at higher altitude tend to score higher. However, $R^2 = `r sprintf("%.3f", slr_R2)`$, so altitude by itself explains only about `r sprintf("%.0f", 100 * slr_R2)`% of the variability in scores. The diagnostics (Figures \@ref(fig:diag-slr-resid) to \@ref(fig:diag-slr-lev)) show a flat residual trend and even spread. The Q-Q plot has a mild left skew from a few low-scoring coffees, which is a minor concern with about 1,000 observations. Independence is assumed, although coffees from the same farm may be related.
+
+**Multiple regression and multicollinearity.** The full model uses altitude, moisture, Category One defects, and Category Two defects together, so the effect of each one is estimated while accounting for the other three. The fitted model is
+$$`r eq_full`$$
+
+Each coefficient is the expected change in score for a one-unit increase in that predictor with the other three held constant. For example, among lots with the same altitude, moisture, and number of Category One defects, each additional Category Two defect is associated with a score about `r sprintf("%.2f", abs(b_full[5]))` points lower. The second question is whether any of the four predictors is related to cup score. The null hypothesis is that none of them are, meaning that the slopes for altitude ($\beta_1$), moisture ($\beta_2$), Category One defects ($\beta_3$), and Category Two defects ($\beta_4$) are all zero ($H_0: \beta_1 = \beta_2 = \beta_3 = \beta_4 = 0$). The overall F-test rejects this (F = `r sprintf("%.2f", full_F)` on `r full_df1` and `r full_df2` df, p \< 0.001; $R^2 = `r sprintf("%.3f", full_R2)`$), so at least one of the four predictors is related to cup score. The predictors are only weakly correlated (largest \|r\| = `r sprintf("%.3f", max_pred_r)`, between the two defect counts), and all VIFs are between `r sprintf("%.2f", vif_min)` and `r sprintf("%.2f", vif_max)` (Table \@ref(tab:vif-table)), so multicollinearity is not a concern.
+
+**Model comparison and selection.** The third question is which of the four predictors are needed. For each one, the partial F-test compares the full model with a reduced model that leaves only that predictor out. The null hypothesis is that the predictor adds nothing once the other three are in the model, so its slope is zero. Category One defects had the smallest partial F, which tests $H_0: \beta_3 = 0$. It was `r sprintf("%.4f", pf_def1)` (p = `r sprintf("%.3f", full_p_def1)`), far below the cutoff of `r sprintf("%.2f", cut4)` (F on 1 and `r cmp_df2` df), so it was removed. In the remaining three-variable model, the partial F values were `r sprintf("%.2f", pf_alt2)` (altitude), `r sprintf("%.2f", pf_moist2)` (moisture), and `r sprintf("%.2f", pf_def2_2)` (Category Two defects), all well above the cutoff, so selection stopped. Automated selection with `regsubsets()` agreed (Table \@ref(tab:regsubsets-table)). Moisture and Category Two defects together also improve on a model with altitude alone (F = `r joint_F` on `r joint_df1` and `r joint_df2` df, p \< 0.001). The final model therefore uses altitude, moisture, and Category Two defects:
+$$`r eq_final`$$
+
+The final model is significant (F = `r sprintf("%.2f", fin_F)` on `r fin_df1` and `r fin_df2` df, p \< 0.001) with adjusted $R^2 = `r sprintf("%.4f", fin_adj)`$, and dropping Category One defects raised adjusted $R^2$ from `r sprintf("%.4f", full_adj)`. The final model diagnostics (Figures \@ref(fig:diag-mlr-resid) to \@ref(fig:diag-mlr-lev)) are similar to the simple model, with a milder lower tail in the Q-Q plot and no influential points.
+
+```{r models-table, echo=FALSE}
+kable(models_tab, booktabs = TRUE, linesep = "", align = "lccc",
+      caption = "Estimated models (*** p < 0.001). Coefficients for each model; the full model's Category One defects estimate is near zero, and the final model drops it.") %>%
+  style_table()
+```
+
+# Results {#results}
+
+Holding the other variables constant, each additional 1,000 m of altitude is associated with a cup score about `r sprintf("%.1f", eff_alt1000)` points higher. A move from 1,000 m to 2,000 m is therefore worth about `r sprintf("%.2f", eff_alt1000 / sd_y)` standard deviations of the score (one SD is `r sprintf("%.1f", sd_y)` points), a modest but real advantage for high-grown coffee. Each 0.01 increase in moisture is associated with about `r sprintf("%.2f", abs(eff_moist01))` fewer points, which plausibly reflects the quality loss from poor drying or storage. Each additional Category Two defect is associated with about `r sprintf("%.2f", abs(eff_def2))` fewer points, so ten extra defects correspond to a drop of about `r sprintf("%.1f", 10 * abs(eff_def2))` points, similar in size to the difference associated with 1,000 m of altitude. Category One defects add almost nothing once these three are in the model, which fits their rarity: `r sprintf("%.1f", mean_def1)` per lot on average and zero for most coffees.
+
+Standardized coefficients put the three predictors on one scale (Table \@ref(tab:coef-table) and Figure `r coef_ref`). Ranked by size, the standardized effects are `r ord_text`, each in standard deviations of cup score per standard deviation of the predictor. The predictors overlap very little, since the VIFs are near 1, so multicollinearity does not distort these estimates. Still, the final model explains only `r sprintf("%.1f", 100 * fin_R2)`% of the variability, so most of what separates a high-scoring coffee from a low-scoring one is not measured here.
+
+```{r coef-plot-body, echo=FALSE, eval=params$portfolio, fig.height=2.6, fig.width=6.5, fig.cap=coef_cap}
+coef_plot
+```
+
+```{r robustness-text, echo=FALSE, results='asis'}
+# Portfolio only: robustness section
+if (params$portfolio) {
+  cat("# Robustness Check {#robustness}\n\n")
+  cat("The t-tests and confidence intervals above assume normal errors with equal variance, but the residuals show a mild left skew. Two checks were used to see whether the conclusions depend on these assumptions. The first replaces the usual standard errors with heteroscedasticity-consistent (HC3) standard errors (Long & Ervin, 2000), which remain valid when the error variance is not constant. These were computed with the sandwich (Zeileis et al., 2020) and lmtest (Zeileis & Hothorn, 2002) packages. The second is a nonparametric bootstrap: the final model was refit on ",
+      format(B, big.mark = ","), " random resamples of the lots, and the middle 95% of each coefficient's estimates forms its interval, with no assumption of normal errors.\n\n",
+      "Table \\@ref(tab:robustness-table) shows the results. For the three predictors, the robust standard errors differ from the classical ones by at most ",
+      sprintf("%.0f", rob_se_change), "%, and the bootstrap intervals are similar to the classical intervals in Table \\@ref(tab:coef-table). ",
+      ifelse(rob_ok,
+             "All three predictors remain significant under the robust errors, and every bootstrap interval excludes zero, so the conclusions do not depend on normal, equal-variance errors. These checks do not address the other limitations, such as missing moisture values or related lots, which are discussed in Section \\@ref(conclusion).",
+             "Not every predictor stays significant under the robust checks, so the conclusions should be read with caution."),
+      "\n\n", sep = "")
+}
+```
+
+```{r robustness-table, echo=FALSE, eval=params$portfolio}
+kable(rob_tab, booktabs = TRUE, linesep = "", align = "lccccc",
+      caption = "Final model with classical and robust (HC3) standard errors and bootstrap confidence intervals.") %>%
+  style_table(fit_width = TRUE)
+```
+
+# Conclusion {#conclusion}
+
+Higher altitude is associated with higher cup scores, and higher moisture and more Category Two defects with lower scores. Category One defects add almost nothing once these are included. The questions of Section \@ref(data) are answered as follows: (1) altitude is linearly related to cup score, (2) at least one of the four predictors is related to cup score, and (3) three of the four, all but Category One defects, are needed.
+
+Several limitations apply. The moisture result is the least reliable: refitting without the `r n_zero` zeros (n = `r n_nz`) changed the moisture coefficient in the full model from about $`r sprintf("%.1f", full_moist)`$ to $`r sprintf("%.1f", nz_moist)`$, while altitude and Category Two defects barely changed. Removing influential points strengthens the fit by construction. With those points kept, selection still chooses the same three predictors, but the altitude effect falls to about `r sprintf("%.1f", all_alt1000)` points per 1,000 m and the variability explained to about `r sprintf("%.0f", 100 * all_R2)`%. A few altitudes near 0 m (the smallest is `r min_alt` m) may be entry errors. Arabica and robusta are combined, and species could affect both the predictors and the score. Coffees from the same farm or region may not be independent, and the residuals have a mild left skew.
+
+These limitations point to several future directions. The first is to add species, country, variety, and processing method as categorical predictors, since about `r sprintf("%.0f", 100 * (1 - fin_R2))`% of the variability is still unexplained and these are recorded in the same database. The second is to account for lots from the same farm or region, for example with a mixed-effects model that gives each region its own baseline score. The third is to recover or impute the missing moisture values, which would show whether the moisture effect is as strong as the refit suggests. Finally, the model should be tested on lots that were not used to fit it, such as newer Coffee Quality Institute reviews. This report describes associations in one data set, so a test on new lots is needed before a producer or buyer could use the model to predict a score.
+
+# References {#references .unnumbered}
+
+```{r references, echo=FALSE, results='asis'}
+# APA references, alphabetized. Entries marked portfolio-only appear only there.
+refs <- c(
+  "Carmichael, L. (2025). Grounding green grading in sensory science: Research to understand physical coffee defects. *25 Magazine*, (24). Specialty Coffee Association. https://sca.coffee/sca-news/25/issue-24-grounding-green-grading",
+  "Coffee Quality Institute. (n.d.). *Coffee Quality Institute database*. https://database.coffeeinstitute.org",
+  "Fox, J., & Weisberg, S. (2019). *An R companion to applied regression* (3rd ed.). Sage. https://www.john-fox.ca/Companion/",
+  "LeDoux, J. (2018). *Coffee quality database* [Data set]. GitHub. https://github.com/jldbc/coffee-quality-database",
+  if (params$portfolio) "Long, J. S., & Ervin, L. H. (2000). Using heteroscedasticity consistent standard errors in the linear regression model. *The American Statistician, 54*(3), 217–224. https://doi.org/10.1080/00031305.2000.10474549",
+  "Lumley, T. (2024). *leaps: Regression subset selection* (R package; uses Fortran code by A. Miller). https://doi.org/10.32614/CRAN.package.leaps",
+  "R Core Team. (2026). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing. https://www.R-project.org/",
+  "Schloerke, B., Cook, D., Larmarange, J., Briatte, F., Marbach, M., Thoen, E., Elberg, A., & Crowley, J. (2025). *GGally: Extension to 'ggplot2'* (R package). https://doi.org/10.32614/CRAN.package.GGally",
+  "Wickham, H., Averick, M., Bryan, J., Chang, W., McGowan, L. D., François, R., Grolemund, G., Hayes, A., Henry, L., Hester, J., Kuhn, M., Pedersen, T. L., Miller, E., Bache, S. M., Müller, K., Ooms, J., Robinson, D., Seidel, D. P., Spinu, V., … Yutani, H. (2019). Welcome to the tidyverse. *Journal of Open Source Software, 4*(43), 1686. https://doi.org/10.21105/joss.01686",
+  "Xie, Y. (2026). *knitr: A general-purpose package for dynamic report generation in R* (R package version 1.52). https://yihui.org/knitr/",
+  if (params$portfolio) "Zeileis, A., & Hothorn, T. (2002). Diagnostic checking in regression relationships. *R News, 2*(3), 7–10. https://CRAN.R-project.org/doc/Rnews/",
+  if (params$portfolio) "Zeileis, A., Köll, S., & Graham, N. (2020). Various versatile variances: An object-oriented implementation of clustered covariances in R. *Journal of Statistical Software, 95*(1), 1–36. https://doi.org/10.18637/jss.v095.i01")
+
+if (knitr::is_latex_output()) {
+  # Hanging indent: first line flush left, later lines indented 0.5 in
+  # (LaTeX skips the indent right after a heading, so the first entry is shifted by hand)
+  cat("\\begingroup\n\\setlength{\\parindent}{-0.5in}\n\\setlength{\\leftskip}{0.5in}\n\\setlength{\\parskip}{6pt}\n\\singlespacing\n\n\\noindent\\hspace*{-0.5in}",
+      paste(refs, collapse = "\n\n"), "\n\n\\endgroup\n", sep = "")
+} else {
+  cat("::: {.refs}\n\n", paste(refs, collapse = "\n\n"), "\n\n:::\n", sep = "")
+}
+```
+
+\newpage
+\singlespacing
+
+# Appendix A: Tables and Exploratory Graphics {#appendix-a .unnumbered}
+
+```{r desc-table, echo=FALSE}
+kable(desc, digits = 3, booktabs = TRUE, linesep = "",
+      caption = paste0("Descriptive statistics (n = ", n, ").")) %>%
+  style_table()
+```
+
+```{r anova-full-table, echo=FALSE}
+kable(anova_full, digits = 3, booktabs = TRUE, linesep = "", caption = cap_full) %>%
+  style_table()
+```
+
+```{r anova-final-table, echo=FALSE}
+kable(anova_final, digits = 3, booktabs = TRUE, linesep = "", caption = cap_final) %>%
+  style_table()
+```
+
+```{r coef-table, echo=FALSE}
+kable(coef_tab, booktabs = TRUE, linesep = "", align = "lcccccc",
+      caption = "Final model coefficients. The standardized beta is the change in cup score (in SDs) per one-SD increase in the predictor, so it can be compared across predictors measured in different units.") %>%
+  style_table(fit_width = TRUE)
+```
+
+```{r vif-table, echo=FALSE}
+kable(vif_tab, digits = 3, booktabs = TRUE, linesep = "",
+      caption = "Variance inflation factors. All are close to 1 (no multicollinearity); the final model does not include Category One defects.") %>%
+  style_table()
+```
+
+```{r backward-table, echo=FALSE}
+kable(backward_tab, booktabs = TRUE, linesep = "",
+      caption = paste0("Backward elimination: partial F values. Only Category One defects falls below the cutoff (F = ",
+                       sprintf("%.2f", cut4), " at alpha = 0.15), so it is the only variable removed.")) %>%
+  style_table(fit_width = TRUE)
+```
+
+```{r regsubsets-table, echo=FALSE}
+kable(regsubsets_tab, booktabs = TRUE, linesep = "",
+      caption = "Backward selection with regsubsets(): best model of each size. The three-variable model matches the manual selection.") %>%
+  style_table()
+```
+
+```{r pairs, echo=FALSE, fig.height=6.5, fig.width=6.5, fig.cap=cap_pairs}
+ggpairs(d, columnLabels = unname(var_labels[names(d)]),
+        lower = list(continuous = wrap("points", alpha = 0.3, color = coffee_col))) +
+  theme(axis.text = element_text(size = 7), strip.text = element_text(size = 7),
+        axis.text.x = element_text(angle = 45, hjust = 1))  # keep axis labels from overlapping
+```
+
+```{r hist, echo=FALSE, fig.height=4.6, fig.width=6.5, fig.cap="Histograms of all variables. Cup scores are roughly bell-shaped with a slight left skew; altitude has a long right tail; both defect counts pile up at or near zero; moisture has a separate spike at 0 (likely missing values) apart from its main cluster near 0.10 to 0.12."}
+d_long %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = coffee_col, color = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(x = NULL, y = "Count")
+```
+
+```{r box, echo=FALSE, fig.height=4.6, fig.width=6.5, fig.cap="Box plots of all variables. Points beyond the whiskers are flagged by the 1.5 x IQR rule; low-scoring coffees, high-altitude farms, and high defect counts account for most of them, and many are plausible real values rather than errors."}
+d_long %>%
+  ggplot(aes(x = "", y = value)) +
+  geom_boxplot(fill = "#D7C4B0", color = coffee_col, outlier.color = "#A0522D") +
+  facet_wrap(~ variable, scales = "free_y") +
+  labs(x = NULL, y = NULL)
+```
+
+```{r coef-plot-app, echo=FALSE, eval=!params$portfolio, fig.height=2.6, fig.width=6.5, fig.cap=coef_cap}
+coef_plot
+```
+
+# Appendix B: Model Diagnostics {#appendix-b .unnumbered}
+
+```{r diag-slr-resid, echo=FALSE, fig.height=3.2, fig.width=5.5, fig.cap="Simple regression: residuals vs. fitted values. The smoother is nearly flat around zero and the spread is even, supporting linearity and constant variance; the vertical stripes come from lots that share the same reported altitude."}
+plot(fit_slr, which = 1, col = adjustcolor(coffee_col, alpha.f = 0.5), pch = 19, sub.caption = "")
+```
+
+```{r diag-slr-qq, echo=FALSE, fig.height=3.2, fig.width=5.5, fig.cap="Simple regression: normal Q-Q plot. Points follow the line in the middle, but the lower tail drops below it, a mild left skew from a few very low-scoring coffees."}
+plot(fit_slr, which = 2, col = adjustcolor(coffee_col, alpha.f = 0.5), pch = 19, sub.caption = "")
+```
+
+```{r diag-slr-lev, echo=FALSE, fig.height=3.2, fig.width=5.5, fig.cap="Simple regression: residuals vs. leverage. A few high-altitude lots have high leverage but small residuals, and no point approaches the Cook's distance contours, so none is influential."}
+plot(fit_slr, which = 5, col = adjustcolor(coffee_col, alpha.f = 0.5), pch = 19, sub.caption = "")
+```
+
+```{r diag-mlr-resid, echo=FALSE, fig.height=3.2, fig.width=5.5, fig.cap="Final model: residuals vs. fitted values. The smoother is flat and the band of residuals is even across the fitted range, so linearity and equal variance look acceptable."}
+plot(modBack_2, which = 1, col = adjustcolor(coffee_col, alpha.f = 0.5), pch = 19, sub.caption = "")
+```
+
+```{r diag-mlr-qq, echo=FALSE, fig.height=3.2, fig.width=5.5, fig.cap="Final model: normal Q-Q plot. The points track the line closely; only the lowest tail departs, and by less than in the simple regression."}
+plot(modBack_2, which = 2, col = adjustcolor(coffee_col, alpha.f = 0.5), pch = 19, sub.caption = "")
+```
+
+```{r diag-mlr-lev, echo=FALSE, fig.height=3.2, fig.width=5.5, fig.cap="Final model: residuals vs. leverage. A few lots have leverage up to about 0.06, but their residuals are small and they sit far from the Cook's distance contour, so none is influential."}
+plot(modBack_2, which = 5, col = adjustcolor(coffee_col, alpha.f = 0.5), pch = 19, sub.caption = "")
+```
+
+# Appendix C: Code {#appendix-c .unnumbered}
+
+Complete, runnable analysis code (an internet connection is needed because the data are read directly from GitHub). The blocks below reproduce all models, tables, and figures, and the last block records the software versions.
+
+```{r code-analysis, ref.label=c("analysis", "robustness-calc"), echo=TRUE, eval=FALSE}
+```
+
+```{r code-tables, ref.label=c("models-table", "robustness-table", "desc-table", "anova-full-table", "anova-final-table", "coef-table", "vif-table", "backward-table", "regsubsets-table"), echo=TRUE, eval=FALSE}
+```
+
+```{r code-figures, ref.label=c("pairs", "hist", "box", "coef-plot-body", "diag-slr-resid", "diag-slr-qq", "diag-slr-lev", "diag-mlr-resid", "diag-mlr-qq", "diag-mlr-lev"), echo=TRUE, eval=FALSE}
+```
+
+```{r session-info, echo=TRUE}
+# Software versions used to produce this report
+sessionInfo()
+```
